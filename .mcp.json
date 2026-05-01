@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "clang": {
+      "command": "python3",
+      "args": ["-m", "clang_mcp.server"],
+      "env": {
+        "PYTHONPATH": "${CLAUDE_PLUGIN_ROOT}"
+      }
+    }
+  }
+}

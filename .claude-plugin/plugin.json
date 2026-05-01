@@ -1,0 +1,7 @@
+{
+  "name": "python-clang-mcp",
+  "version": "0.1.0",
+  "description": "C/C++ code introspection via libclang — fills gaps that clangd-via-LSP cannot expose (macro expansion at use-site, record layout, predicate-based AST queries, bitfield audits, attribute audits, call-site argument patterns).",
+  "license": "MIT",
+  "keywords": ["c", "cpp", "clang", "libclang", "code-intelligence", "ast", "mcp"]
+}
