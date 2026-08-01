@@ -1,5 +1,7 @@
 /* Companion to conflict_a.c — same tag name, different shape. */
 
+#include "hconflict_b.h"
+
 struct conflict_t {
     double y;
     double z;

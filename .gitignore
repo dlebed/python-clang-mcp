@@ -14,3 +14,7 @@ htmlcov/
 tests/fixtures/c_project/build/
 tests/fixtures/c_project/compile_commands.json
 .cache/
+
+# Local example projects for testing (e.g. a u-boot clone) and the root compile DB symlink
+examples/
+/compile_commands.json

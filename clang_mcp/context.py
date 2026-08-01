@@ -40,6 +40,28 @@ def _resolve_compile_db_path(explicit: str | None) -> str:
     )
 
 
+def _warm_up_index(index: clang.cindex.Index) -> None:
+    """Synchronously parse one trivial in-memory TU through ``index``.
+
+    libclang lazily initializes CIndexer::ResourcesPath (a plain std::string
+    with no lock — llvm/llvm-project#25896) on the first parse, and ctypes
+    releases the GIL around clang_parseTranslationUnit, so a cold-start thread
+    fan-out (e.g. ``walk_project``) races on that init and corrupts the heap
+    (observed: SIGTRAP process death, spurious ParseFailed storms). Paying one
+    cheap parse here, before any threads exist, makes every later first-parse
+    a read of already-initialized state. Best-effort: a warm-up failure must
+    never kill context build — the parse lock in ``tu_cache`` still guards us.
+    """
+    try:
+        index.parse(
+            "clang_mcp_warmup.c",
+            args=[],
+            unsaved_files=[("clang_mcp_warmup.c", "int _clang_mcp_warmup;")],
+        )
+    except Exception:
+        pass
+
+
 def build_context(compile_db_dir: str | None = None) -> ServerContext:
     libclang_env = configure()
     db_dir = _resolve_compile_db_path(compile_db_dir)
@@ -48,6 +70,7 @@ def build_context(compile_db_dir: str | None = None) -> ServerContext:
     )
     index = clang.cindex.Index.create()
     tu_cache = TUCache(db=compile_db, index=index)
+    _warm_up_index(index)
     return ServerContext(
         libclang_env=libclang_env,
         compile_db=compile_db,

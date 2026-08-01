@@ -60,6 +60,47 @@ union variant_t {
     float    as_float;
 };
 
+/* Unnamed bitfield between named fields — regression for offset handling:
+   `int : 4;` must not be coerced to offset 0 (it lives at bit 32 here) and
+   must not corrupt `b`'s offset / padding.
+   clang -fdump-record-layouts ground truth (LP64):
+     0      | int a
+     4:0-3  | int          (unnamed)
+     4:4-7  | int b
+     sizeof=8, align=4                                                      */
+struct unnamed_bf_t {
+    int a;
+    int    : 4;
+    int b  : 4;
+};
+
+/* Zero-width bitfield forces the next bitfield to a fresh host unit.
+   clang -fdump-record-layouts ground truth (LP64):
+     0:0-2  | uint8_t x
+     1:-    | uint8_t      (zero-width)
+     1:0-1  | uint8_t y
+     sizeof=2, align=1                                                      */
+struct zero_width_t {
+    uint8_t x : 3;
+    uint8_t   : 0;
+    uint8_t y : 2;
+};
+
+/* Flexible array member — its size is unknowable; record_layout must report
+   flexible_array=true, size=0 instead of leaking libclang's -2 error code.
+   Ground truth: len @ 0, data @ 4, sizeof=4, align=4.                      */
+struct flex_t {
+    uint32_t len;
+    uint8_t  data[];
+};
+
+/* Typedef-of-record — record_layout("point_t") must resolve through the
+   typedef to struct point_tag. Ground truth: px @ 0, py @ 4, sizeof=8.     */
+typedef struct point_tag {
+    int px;
+    int py;
+} point_t;
+
 /* ---------- Enums ---------- */
 
 enum status_e {

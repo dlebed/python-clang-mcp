@@ -7,13 +7,26 @@ System-header attributes are filtered out by default — limit to user code via
 from __future__ import annotations
 
 import fnmatch
-import os
 from typing import Iterator
 
 import clang.cindex
 
-from ..ast_walker import Location
+from ..ast_walker import (
+    Location,
+    canonical_file_path,
+    files_for_glob,
+    safe_kind_name,
+    tu_base_dir,
+    walk_project_files,
+)
 from ..context import ServerContext
+from ._paging import (
+    EMPTY_RESULT_HINT,
+    GLOB_DESCRIPTION,
+    PAGING_DESCRIPTION,
+    shape_results,
+    validate_paging,
+)
 
 
 DESCRIPTION = (
@@ -22,7 +35,13 @@ DESCRIPTION = (
     "`__attribute__((deprecated(\"msg\")))`, `[[noreturn]]`, etc. "
     "Filter by `attribute_name` to find only one (e.g. \"packed\"), and by "
     "`in_file_glob` to scope to specific files. System-header attributes are "
-    "excluded automatically."
+    "excluded automatically. "
+    "`in_file_glob` filters result locations and also prefilters parsing: a "
+    "glob matching .c TU paths in the compile DB restricts which TUs are "
+    "parsed (fast); a header-only glob matches no TU path, so every TU must "
+    "be parsed to find header-located results (slow)."
+    + GLOB_DESCRIPTION
+    + PAGING_DESCRIPTION
 )
 
 
@@ -256,10 +275,10 @@ def _target_dedup_key(
     loc = canonical.location
     f = loc.file.name if loc.file else None
     return (
-        os.path.abspath(f) if f else None,
+        canonical_file_path(f),
         loc.line,
         loc.column,
-        canonical.kind.name,
+        safe_kind_name(canonical),
         attr_name,
     )
 
@@ -269,35 +288,65 @@ def _normalize_cursor_attr_name(cursor: clang.cindex.Cursor, raw_name: str) -> s
     return _normalize_attr_name(raw_name) if raw_name else ""
 
 
-def find_attributes(
+def _summarize(r: dict) -> dict:
+    target = r.get("target")
+    return {
+        "attribute": r["attribute"],
+        "target_kind": target["kind"] if target else None,
+        "target_name": target["name"] if target else None,
+        "file": r["cursor_location"]["file"],
+        "line": r["cursor_location"]["line"],
+    }
+
+
+def _scan_tu(
     ctx: ServerContext,
-    attribute_name: str | None = None,
-    in_file_glob: str | None = None,
-) -> list[dict]:
-    files = ctx.compile_db.all_files()
-    seen: set[tuple] = set()
-    results: list[dict] = []
+    file: str,
+    attribute_name: str | None,
+    in_file_glob: str | None,
+) -> list[tuple[tuple, dict]]:
+    """Collect (dedupe_key, entry) pairs for the attributes in one TU.
 
-    def _emit(entry: dict, target: clang.cindex.Cursor | None) -> None:
-        key = _target_dedup_key(target, entry["attribute"])
-        if key in seen:
-            return
-        seen.add(key)
-        results.append(entry)
+    Both extraction paths run in a single cursor walk (each TU used to be
+    walked twice — ≈2× the cost):
 
-    for f in files:
-        cached = ctx.tu_cache.get(f)
-        # Path A — attribute child cursors (PACKED_ATTR, ALIGNED_ATTR, UNEXPOSED_ATTR…).
-        for cursor, parent in _walk_with_parent(cached.tu.cursor):
-            if not cursor.kind.is_attribute():
-                continue
-            loc = cursor.location
-            if loc.file is None or loc.is_in_system_header:
-                continue
-            file_path = loc.file.name
-            if in_file_glob and not fnmatch.fnmatch(file_path, in_file_glob):
-                continue
+    * Path A — attribute child cursors (PACKED_ATTR, ALIGNED_ATTR,
+      UNEXPOSED_ATTR…).
+    * Path B — token-scan of declaration cursors for flag-only attributes
+      (`noreturn`, `pure`, `const`, `nothrow`, etc.) that libclang doesn't
+      surface as child cursors.
 
+    Cursor-derived (path A) entries are returned before token-derived (path B)
+    entries so that dedupe — first-wins on the (declaration, attribute) key —
+    keeps the richer cursor form, exactly as the old two-pass order did.
+
+    Runs under ``tu_base_dir(entry.directory)`` so glob matching, dedupe keys,
+    and reported locations all use canonical absolute paths even when libclang
+    reports header paths relative to the entry directory (kernel-style DBs).
+    """
+    cached = ctx.tu_cache.get(file)
+    with tu_base_dir(cached.entry.directory):
+        return _scan_cursors(cached.tu, attribute_name, in_file_glob)
+
+
+def _scan_cursors(
+    tu: clang.cindex.TranslationUnit,
+    attribute_name: str | None,
+    in_file_glob: str | None,
+) -> list[tuple[tuple, dict]]:
+    cursor_entries: list[tuple[tuple, dict]] = []
+    token_entries: list[tuple[tuple, dict]] = []
+
+    for cursor, parent in _walk_with_parent(tu.cursor):
+        loc = cursor.location
+        if loc.file is None or loc.is_in_system_header:
+            continue
+        file_path = canonical_file_path(loc.file.name)
+        if in_file_glob and not fnmatch.fnmatch(file_path, in_file_glob):
+            continue
+
+        # Path A — attribute child cursors.
+        if cursor.kind.is_attribute():
             attr_name_raw, attr_args = _extract_attr_info(cursor)
             attr_name = _normalize_cursor_attr_name(cursor, attr_name_raw)
             if attribute_name and attr_name != attribute_name:
@@ -306,60 +355,79 @@ def find_attributes(
             entry: dict = {
                 "attribute": attr_name,
                 "attribute_args": attr_args,
-                "cursor_kind": cursor.kind.name,
+                "cursor_kind": safe_kind_name(cursor),
                 "cursor_location": Location.from_cursor(cursor).to_dict(),
             }
             if parent is not None:
                 entry["target"] = {
-                    "kind": parent.kind.name,
+                    "kind": safe_kind_name(parent),
                     "name": parent.spelling,
                     "location": Location.from_cursor(parent).to_dict(),
                 }
-            _emit(entry, parent)
+            cursor_entries.append((_target_dedup_key(parent, attr_name), entry))
+            continue
 
-        # Path B — token-scan declaration cursors for flag-only attributes
-        # (`noreturn`, `pure`, `const`, `nothrow`, etc.) that libclang doesn't
-        # surface as child cursors.
-        for cursor, _ in _walk_with_parent(cached.tu.cursor):
-            if not cursor.kind.is_declaration():
-                continue
-            if cursor.kind in (
-                clang.cindex.CursorKind.TRANSLATION_UNIT,
-                clang.cindex.CursorKind.PARM_DECL,
-                clang.cindex.CursorKind.FIELD_DECL,
-            ):
-                continue
-            loc = cursor.location
-            if loc.file is None or loc.is_in_system_header:
-                continue
-            file_path = loc.file.name
-            if in_file_glob and not fnmatch.fnmatch(file_path, in_file_glob):
-                continue
+        # Path B — token-scan declaration cursors.
+        if not cursor.kind.is_declaration():
+            continue
+        if cursor.kind in (
+            clang.cindex.CursorKind.TRANSLATION_UNIT,
+            clang.cindex.CursorKind.PARM_DECL,
+            clang.cindex.CursorKind.FIELD_DECL,
+        ):
+            continue
 
-            for attr in _scan_decl_attribute_tokens(cursor):
-                attr_name = attr["name"]
-                if attribute_name and attr_name != attribute_name:
-                    continue
-                attr_loc = attr["location"]
-                attr_file = (
-                    attr_loc.file.name if attr_loc.file else file_path
-                )
-                entry = {
-                    "attribute": attr_name,
-                    "attribute_args": attr["args"],
-                    "cursor_kind": "TOKEN_DERIVED",
-                    "cursor_location": {
-                        "file": os.path.abspath(attr_file) if attr_file else None,
-                        "line": attr_loc.line,
-                        "column": attr_loc.column,
-                    },
-                    "target": {
-                        "kind": cursor.kind.name,
-                        "name": cursor.spelling,
-                        "location": Location.from_cursor(cursor).to_dict(),
-                    },
-                }
-                _emit(entry, cursor)
+        for attr in _scan_decl_attribute_tokens(cursor):
+            attr_name = attr["name"]
+            if attribute_name and attr_name != attribute_name:
+                continue
+            attr_loc = attr["location"]
+            attr_file = attr_loc.file.name if attr_loc.file else file_path
+            entry = {
+                "attribute": attr_name,
+                "attribute_args": attr["args"],
+                "cursor_kind": "TOKEN_DERIVED",
+                "cursor_location": {
+                    "file": canonical_file_path(attr_file),
+                    "line": attr_loc.line,
+                    "column": attr_loc.column,
+                },
+                "target": {
+                    "kind": safe_kind_name(cursor),
+                    "name": cursor.spelling,
+                    "location": Location.from_cursor(cursor).to_dict(),
+                },
+            }
+            token_entries.append((_target_dedup_key(cursor, attr_name), entry))
+
+    return cursor_entries + token_entries
+
+
+def find_attributes(
+    ctx: ServerContext,
+    attribute_name: str | None = None,
+    in_file_glob: str | None = None,
+    max_results: int = 200,
+    offset: int = 0,
+    response_format: str = "full",
+) -> dict:
+    validate_paging(max_results, offset, response_format)
+
+    files = files_for_glob(ctx, in_file_glob)
+    raw = walk_project_files(
+        ctx, files, lambda f: _scan_tu(ctx, f, attribute_name, in_file_glob)
+    )
+
+    # Dedupe by (canonical declaration, attribute) AFTER aggregation — the
+    # same attribute surfaces once per including TU and once per extraction
+    # path — then sort: pagination determinism requires sorted output.
+    seen: set[tuple] = set()
+    results: list[dict] = []
+    for key, entry in raw:
+        if key in seen:
+            continue
+        seen.add(key)
+        results.append(entry)
 
     results.sort(
         key=lambda r: (
@@ -369,4 +437,12 @@ def find_attributes(
             r["attribute"],
         )
     )
-    return results
+    return shape_results(
+        results,
+        max_results=max_results,
+        offset=offset,
+        response_format=response_format,
+        summarize=_summarize,
+        file_of=lambda r: r["cursor_location"]["file"],
+        empty_hint=EMPTY_RESULT_HINT,
+    )

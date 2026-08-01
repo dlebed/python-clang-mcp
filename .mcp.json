@@ -1,8 +1,8 @@
 {
   "mcpServers": {
     "clang": {
-      "command": "python3",
-      "args": ["-m", "clang_mcp.server"],
+      "command": "uv",
+      "args": ["run", "--with", "mcp<2", "--with", "libclang", "python", "-m", "clang_mcp.server"],
       "env": {
         "PYTHONPATH": "${CLAUDE_PLUGIN_ROOT}"
       }

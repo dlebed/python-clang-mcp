@@ -18,7 +18,8 @@ import subprocess
 
 import clang.cindex
 
-from ..ast_walker import walk_tu
+from ..ast_walker import canonical_file_path, tu_base_dir, walk_tu
+from ..compile_db import CompileEntry
 from ..context import ServerContext
 from ..errors import FileNotInCompileDatabase, ParseFailed
 
@@ -27,13 +28,41 @@ DESCRIPTION = (
     "Show the recursively-expanded source at a use-site (file:line:column). "
     "Returns both the textual expansion (as the preprocessor sees it) and the "
     "list of macros transitively invoked. Use this when you need to know what "
-    "a macro actually becomes here, not just its definition."
+    "a macro actually becomes here, not just its definition. "
+    "Path semantics: pass an absolute path (relative paths resolve against "
+    "the server's working directory, not the client's). `file` may be a "
+    ".c/.cpp TU listed in the compile DB (fastest) or a header — for headers "
+    "the server scans TUs (bounded) for one that includes it; pass the "
+    "including TU directly to skip the scan."
 )
 
 
 _LINE_DIRECTIVE = re.compile(r'^# (\d+) "([^"]+)"')
 
 _HEADER_EXTENSIONS = (".h", ".hh", ".hpp", ".hxx", ".H", ".inc")
+
+# GCC-only flags clang's *driver* hard-rejects ("unknown argument"). libclang's
+# in-process parse tolerates them (they surface as diagnostics), but a
+# `clang -E` subprocess exits nonzero, so strip them before invoking. Seeded
+# from kernel-style builds (Linux/u-boot Makefiles).
+_DRIVER_REJECTED_FLAGS = frozenset(
+    {
+        "-fconserve-stack",
+        "-fno-allow-store-data-races",
+        "-mrecord-mcount",
+        "-fno-toplevel-reorder",
+    }
+)
+
+# When scanning TUs to find one that includes a requested header, stop after
+# this many parses — a full scan is a full-project parse on kernel-scale DBs.
+_HEADER_SCAN_TU_CAP = 200
+
+# How many stderr lines to surface when `clang -E` fails.
+_MAX_STDERR_LINES = 5
+
+# macOS sandbox noise emitted by xcrun; harmless, never part of the real error.
+_STDERR_NOISE_MARKERS = ("couldn't create cache file",)
 
 
 def _resolve_tu_for_path(ctx: ServerContext, file: str) -> str:
@@ -54,16 +83,30 @@ def _resolve_tu_for_path(ctx: ServerContext, file: str) -> str:
     is_header = abs_path.lower().endswith(
         tuple(ext.lower() for ext in _HEADER_EXTENSIONS)
     )
+    scanned = 0
     for tu_file in db_files:
+        if scanned >= _HEADER_SCAN_TU_CAP:
+            raise FileNotInCompileDatabase(
+                f"{abs_path}: header not reachable within {scanned} scanned TUs "
+                f"(cap reached; the compile DB has {len(db_files)}); pass the "
+                f".c/.cpp TU that includes it instead."
+            )
+        scanned += 1
         try:
-            cached = ctx.tu_cache.get(tu_file)
+            # detailed=True: the matching TU is re-used below by expand_macros
+            # proper, which needs the detailed preprocessing record — parsing
+            # the detailed flavor here turns that lookup into a cache hit.
+            cached = ctx.tu_cache.get(tu_file, detailed=True)
         except Exception:
             continue
         for inc in cached.tu.get_includes():
             included_file = inc.include
             if included_file is None:
                 continue
-            if os.path.abspath(included_file.name) == abs_path:
+            # canonical_file_path with the entry directory: headers pulled in
+            # through relative -I flags are reported relative under
+            # -working-directory (kernel-style DBs).
+            if canonical_file_path(included_file.name, cached.entry.directory) == abs_path:
                 return tu_file
 
     hint = (
@@ -127,7 +170,9 @@ def _macros_at_position(
         ext = cursor.extent
         if ext.start.file is None:
             continue
-        if os.path.abspath(ext.start.file.name) != abs_file:
+        # canonical_file_path (ambient tu_base_dir): use-sites in headers
+        # resolved via relative -I flags carry relative paths (kernel DBs).
+        if canonical_file_path(ext.start.file.name) != canonical_file_path(abs_file):
             continue
         file_macros.append(cursor)
 
@@ -149,26 +194,84 @@ def _macros_at_position(
     return out
 
 
-def _run_preprocessor(flags: list[str], file: str) -> str:
+def _strip_driver_rejected_flags(flags: list[str]) -> list[str]:
+    """Drop flags clang's driver refuses outright (GCC-only kernel flags).
+
+    ``-mabi=`` values are target-specific: clang accepts them for RISC-V but
+    rejects e.g. ``-mabi=lp64`` for aarch64, where GCC requires it — so strip
+    them unless the entry targets riscv.
+    """
+    target = ""
+    for i, flag in enumerate(flags):
+        if flag.startswith("--target="):
+            target = flag.split("=", 1)[1]
+        elif flag in ("-target", "--target") and i + 1 < len(flags):
+            target = flags[i + 1]
+    out: list[str] = []
+    for flag in flags:
+        if flag in _DRIVER_REJECTED_FLAGS:
+            continue
+        if flag.startswith("-mabi=") and "riscv" not in target:
+            continue
+        out.append(flag)
+    return out
+
+
+def _stderr_excerpt(proc: subprocess.CompletedProcess) -> str:
+    """First few meaningful stderr lines, minus macOS sandbox/xcrun noise."""
+    lines = [
+        ln
+        for ln in (proc.stderr or "").splitlines()
+        if ln.strip() and not any(marker in ln for marker in _STDERR_NOISE_MARKERS)
+    ]
+    return "\n".join(lines[:_MAX_STDERR_LINES]) or (proc.stdout or "").strip()[:500]
+
+
+def _run_preprocessor(entry: CompileEntry, file: str) -> str:
     clang_bin = shutil.which("clang") or "clang"
-    # `-E -dD -fno-show-column` keeps macro definitions visible and stable line marks.
     # We deliberately don't use `-P`: we rely on the `# <n> "<file>"` directives to
     # map preprocessed output back to original source lines.
-    cmd = [clang_bin, "-E", file, *flags]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    # `-Qunused-arguments -Wno-unknown-warning-option` silence GCC-style noise
+    # from kernel compile DBs; flags clang hard-rejects are stripped up front.
+    flags = _strip_driver_rejected_flags(list(entry.flags))
+    cmd = [
+        clang_bin,
+        "-E",
+        file,
+        *flags,
+        "-Qunused-arguments",
+        "-Wno-unknown-warning-option",
+    ]
+    # cwd = the entry's directory, belt-and-braces alongside the
+    # `-working-directory=` flag already present in normalized entry flags
+    # (clang -E honors both): relative -I/-include resolve per the compile DB
+    # spec regardless of the server's CWD.
+    proc = subprocess.run(
+        cmd, capture_output=True, text=True, check=False, cwd=entry.directory
+    )
     if proc.returncode != 0:
         raise ParseFailed(
-            f"clang -E failed for {file}: {proc.stderr.strip() or proc.stdout.strip()}"
+            f"clang -E failed for {file} (exit {proc.returncode}). "
+            f"First stderr lines:\n{_stderr_excerpt(proc)}\n"
+            f"If the flags look wrong, inspect the compile DB entry via "
+            f"project_info; parse_diagnostics on this file shows what "
+            f"libclang itself makes of it."
         )
     return proc.stdout
 
 
-def _expansion_for_line(preprocessed: str, target_file: str, target_line: int) -> str:
+def _expansion_for_line(
+    preprocessed: str, target_file: str, target_line: int, base_dir: str | None = None
+) -> str:
     """Return the preprocessed text that maps to ``target_file:target_line``.
 
     Multiple expanded lines may correspond to one original line; we join them.
+    ``base_dir`` (the compile-DB entry directory) canonicalizes the relative
+    paths ``clang -E`` emits in ``# <n> "<file>"`` directives when run with
+    ``cwd=entry.directory`` — abspath would resolve them against the server
+    CWD and never match the target.
     """
-    target_abs = os.path.abspath(target_file)
+    target_abs = canonical_file_path(target_file, base_dir)
     current_file: str | None = None
     current_line = 0
     captured: list[str] = []
@@ -176,7 +279,7 @@ def _expansion_for_line(preprocessed: str, target_file: str, target_line: int) -
         m = _LINE_DIRECTIVE.match(raw)
         if m:
             current_line = int(m.group(1))
-            current_file = os.path.abspath(m.group(2))
+            current_file = canonical_file_path(m.group(2), base_dir)
             continue
         if current_file == target_abs and current_line == target_line:
             if raw.strip():
@@ -196,18 +299,25 @@ def expand_macros(
     # Headers aren't directly in the compile DB; resolve to a TU that includes
     # them so the preprocessor sees the right context.
     tu_path = _resolve_tu_for_path(ctx, abs_file)
-    cached = ctx.tu_cache.get(tu_path)
+    # detailed=True: macro-instantiation cursors only exist when the TU is
+    # parsed with PARSE_DETAILED_PROCESSING_RECORD; the default (cheaper)
+    # parse flavor used by the other tools omits it.
+    cached = ctx.tu_cache.get(tu_path, detailed=True)
 
     # Macro instantiations in libclang's preprocessing record carry the
     # original (header) file location; filter on the user-supplied path so the
     # answer reflects the use-site they asked about, not other expansions in
-    # the TU.
-    macros_used = _macros_at_position(cached.tu, abs_file, int(line), int(column))
+    # the TU. tu_base_dir canonicalizes the relative paths libclang reports
+    # for headers resolved via relative -I flags (kernel-style DBs).
+    with tu_base_dir(cached.entry.directory):
+        macros_used = _macros_at_position(cached.tu, abs_file, int(line), int(column))
 
     # Run the preprocessor on the TU. Its output contains `# N "header.h"`
     # directives that map the expanded text back to the original header lines.
-    preprocessed = _run_preprocessor(list(cached.entry.flags), tu_path)
-    expansion = _expansion_for_line(preprocessed, abs_file, int(line))
+    preprocessed = _run_preprocessor(cached.entry, tu_path)
+    expansion = _expansion_for_line(
+        preprocessed, abs_file, int(line), base_dir=cached.entry.directory
+    )
 
     return {
         "expansion": expansion,

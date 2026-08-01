@@ -2,9 +2,21 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
+
 import pytest
 
-from clang_mcp.tools.expand_macros import expand_macros
+import clang_mcp.tools.expand_macros as expand_macros_mod
+from clang_mcp.compile_db import CompileEntry
+from clang_mcp.context import build_context
+from clang_mcp.errors import FileNotInCompileDatabase, ParseFailed
+from clang_mcp.tools.expand_macros import (
+    _run_preprocessor,
+    _stderr_excerpt,
+    _strip_driver_rejected_flags,
+    expand_macros,
+)
 
 
 def test_quad_macro_expansion(ctx, fixture_main_c):
@@ -54,10 +66,105 @@ def test_expand_macros_unknown_file_raises_clear_error(ctx, tmp_path):
     """Passing a file that isn't in the DB and isn't included by any TU must
     raise FileNotInCompileDatabase with a helpful message — not parse_failed.
     """
-    from clang_mcp.errors import FileNotInCompileDatabase
-
     orphan = tmp_path / "orphan.h"
     orphan.write_text("#define FOO 1\n")
     with pytest.raises(FileNotInCompileDatabase) as exc:
         expand_macros(ctx, str(orphan), line=1, column=1)
     assert "header" in str(exc.value).lower() or "compile_commands" in str(exc.value).lower()
+
+
+def test_expand_macros_with_gcc_only_flags_in_db(tmp_path):
+    """A DB entry carrying GCC-only flags clang's driver hard-rejects
+    (kernel/u-boot builds: -fconserve-stack etc.) must still expand macros:
+    the flags are stripped before `clang -E` runs.
+    """
+    src = tmp_path / "main.c"
+    src.write_text("#define DOUBLE(x) ((x) * 2)\nint value = DOUBLE(21);\n")
+    (tmp_path / "compile_commands.json").write_text(
+        json.dumps(
+            [
+                {
+                    "directory": str(tmp_path),
+                    "file": "main.c",
+                    "command": (
+                        "cc -fconserve-stack -mrecord-mcount "
+                        "-fno-allow-store-data-races -c -o main.o main.c"
+                    ),
+                }
+            ]
+        )
+    )
+    local_ctx = build_context(str(tmp_path))
+    result = expand_macros(local_ctx, str(src), line=2, column=13)
+    assert "((21) * 2)" in result["expansion"]
+    assert result["macros_used"] == ["DOUBLE"]
+
+
+def test_strip_driver_rejected_flags_mabi_target_sensitive():
+    # aarch64 (and target-less) entries: GCC's -mabi=lp64 is rejected by clang.
+    stripped = _strip_driver_rejected_flags(
+        ["--target=aarch64-linux-gnu", "-mabi=lp64", "-fconserve-stack", "-O2"]
+    )
+    assert stripped == ["--target=aarch64-linux-gnu", "-O2"]
+    # riscv entries: clang accepts (requires) -mabi= — keep it.
+    kept = _strip_driver_rejected_flags(
+        ["--target=riscv64-linux-gnu", "-mabi=lp64d", "-O2"]
+    )
+    assert kept == ["--target=riscv64-linux-gnu", "-mabi=lp64d", "-O2"]
+    # separate-argument -target spelling resolves the target too.
+    kept2 = _strip_driver_rejected_flags(["-target", "riscv32-unknown-elf", "-mabi=ilp32"])
+    assert kept2 == ["-target", "riscv32-unknown-elf", "-mabi=ilp32"]
+
+
+def test_run_preprocessor_failure_includes_stderr(tmp_path):
+    """A residual hard driver error must surface WHY: the ParseFailed message
+    carries the first stderr lines, not a bare 'clang -E failed'.
+    """
+    src = tmp_path / "broken.c"
+    src.write_text("int x;\n")
+    entry = CompileEntry(
+        file=str(src),
+        directory=str(tmp_path),
+        flags=("-fdefinitely-not-a-real-clang-flag",),
+    )
+    with pytest.raises(ParseFailed) as exc:
+        _run_preprocessor(entry, str(src))
+    msg = str(exc.value)
+    assert "clang -E failed" in msg
+    assert "exit" in msg
+    # The driver's own diagnostic (naming the offending flag) is included.
+    assert "-fdefinitely-not-a-real-clang-flag" in msg
+
+
+def test_stderr_excerpt_filters_macos_xcrun_noise():
+    proc = subprocess.CompletedProcess(
+        args=["clang"],
+        returncode=1,
+        stdout="",
+        stderr=(
+            "couldn't create cache file /var/folders/xx (errno=1) xcrun\n"
+            "clang: error: unknown argument: '-fbogus'\n"
+            "\n"
+            "line2\nline3\nline4\nline5\nline6-over-cap\n"
+        ),
+    )
+    excerpt = _stderr_excerpt(proc)
+    lines = excerpt.splitlines()
+    assert lines[0] == "clang: error: unknown argument: '-fbogus'"
+    assert "couldn't create cache file" not in excerpt
+    assert len(lines) <= 5
+    assert "line6-over-cap" not in excerpt
+
+
+def test_header_scan_cap_error_is_actionable(ctx, tmp_path, monkeypatch):
+    """With the TU-scan cap exceeded, the error tells the caller to pass the
+    including TU instead of silently parsing the whole project.
+    """
+    monkeypatch.setattr(expand_macros_mod, "_HEADER_SCAN_TU_CAP", 1)
+    orphan = tmp_path / "unreachable.h"
+    orphan.write_text("#define FOO 1\n")
+    with pytest.raises(FileNotInCompileDatabase) as exc:
+        expand_macros(ctx, str(orphan), line=1, column=1)
+    msg = str(exc.value)
+    assert "not reachable within 1 scanned TU" in msg
+    assert ".c/.cpp TU that includes it" in msg
